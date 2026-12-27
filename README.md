@@ -13,7 +13,7 @@ not blind free text.
 - PostgreSQL with pgvector and Apache AGE extensions
 - Emacs with org-mode
 - `transient` (ships with Emacs 28+ / commonly already installed via magit)
-- API key: Anthropic or OpenAI (only for the agent — textbook ingestion embeds locally, no key needed)
+- Rhumbline on a local Unix socket, or an Anthropic or OpenAI key (only for the agent — textbook ingestion embeds locally, no key needed)
 - Network access to github.com the first time the package loads (to download
   the prebuilt `chiron-rs`/`chiron-ingest` binaries — automatic, see below)
   and to huggingface.co the first time either binary actually runs (see
@@ -129,7 +129,15 @@ program path:
 (setq feynman-chiron-backend-program "~/.emacs.d/bin/chiron-rs")  ; omit if auto-detected
 ```
 
-API keys: set `feynman-chiron-anthropic-key` / `feynman-chiron-openai-key`
+To use a local Rhumbline agent, set
+`(setq feynman-chiron-default-provider 'rhumbline)` and use a backend
+built with Rhumbline support. The backend sends `POST /v1/messages` to
+`$RHUMBLINE_SOCKET` or `~/.local/run/rhumbline/agent.sock`. It uses the
+Anthropic model setting, skips API key lookup and never falls back to a
+network endpoint. Allow enough time for multiple requests per turn with
+`feynman-chiron-response-timeout`.
+
+For direct API access, set `feynman-chiron-anthropic-key` / `feynman-chiron-openai-key`
 directly, or leave them `nil` to fall back to `auth-source` (e.g. `~/.authinfo.gpg`
 with `machine api.anthropic.com login apikey password sk-ant-...`). See
 [Configuration](#configuration) below for the full variable reference.
@@ -199,14 +207,14 @@ Global settings (`M-x customize-group RET feynman-chiron RET`, or `setq`):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `feynman-chiron-default-provider` | `anthropic` | `openai` or `anthropic`, used when a buffer doesn't override it |
+| `feynman-chiron-default-provider` | `anthropic` | `rhumbline`, `openai` or `anthropic`, used when a buffer doesn't override it |
 | `feynman-chiron-openai-model` | `"gpt-4"` | Default OpenAI model name |
 | `feynman-chiron-anthropic-model` | `"claude-sonnet-4-6"` | Default Anthropic model name |
 | `feynman-chiron-openai-key` | `nil` | OpenAI API key: string, zero-arg function (e.g. `password-store-get`), or `nil` to fall back to `auth-source` (host `api.openai.com`) |
 | `feynman-chiron-anthropic-key` | `nil` | Anthropic API key: string, zero-arg function, or `nil` to fall back to `auth-source` (host `api.anthropic.com`) |
 | `feynman-chiron-backend-program` | `nil` | Path to the `chiron-rs` binary; `nil` auto-detects via `PATH`, then `chiron-rs/target/release/chiron-rs` next to the package, then `feynman-chiron-backend-install-dir`, then downloads it automatically |
 | `feynman-chiron-backend-install-dir` | `bin/` inside the package checkout | Where the prebuilt binary is downloaded to (deliberately outside your shell `PATH` — the binary has no standalone use) |
-| `feynman-chiron-endpoint-url` | `nil` | Base URL override for whichever provider is active — an OpenAI-compatible endpoint (Groq, Mistral, Ollama, …) when provider is `openai`, or a local Anthropic-API-compatible proxy (e.g. Meridian) when provider is `anthropic`; `nil` uses each provider's own real API endpoint |
+| `feynman-chiron-endpoint-url` | `nil` | Base URL override for whichever provider is active — an OpenAI-compatible endpoint (Groq, Mistral, Ollama, …) when provider is `openai`, or a local Anthropic-API-compatible proxy when provider is `anthropic`; `nil` uses the provider's API endpoint. Rhumbline ignores this setting |
 | `feynman-chiron-backend-buffer` | `" *feynman-backend*"` | Name of the buffer holding the backend process's stderr/stdout |
 | `feynman-chiron-response-timeout` | `60` | Seconds to wait for a response from the agent. A real LLM call — especially through a CLI-proxying endpoint that spawns a subprocess per request — can take well over 10s |
 

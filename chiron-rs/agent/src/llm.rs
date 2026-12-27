@@ -48,6 +48,10 @@ impl SystemBlock {
     }
 }
 
+fn system_text(system: &[SystemBlock]) -> String {
+    system.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n\n")
+}
+
 /// Send a system+user message pair to the configured LLM provider.
 /// Returns the assistant's text response. SYSTEM is a list of blocks, not
 /// one flat string, so the caller can mark which parts are worth caching
@@ -58,47 +62,32 @@ impl SystemBlock {
 /// there even though `cache` itself is a no-op on that branch.
 pub async fn chat(client: &Client, provider: &Provider, system: &[SystemBlock], user: &str) -> Result<String> {
     match provider {
-        Provider::Anthropic { api_key, model, base_url } => {
+        Provider::Rhumbline { socket, .. } => {
+            let request = Client::builder()
+                .no_proxy()
+                .unix_socket(socket.clone())
+                .timeout(std::time::Duration::from_secs(310))
+                .build()?
+                .post("http://localhost/v1/messages");
+            messages(request, provider, Value::String(system_text(system)), user).await
+        }
+        Provider::Anthropic { api_key, base_url, .. } => {
             let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-            let system_json: Vec<Value> = system.iter().map(|block| {
+            let blocks = system.iter().map(|block| {
                 let mut v = json!({"type": "text", "text": block.text});
                 if block.cache {
                     v["cache_control"] = json!({"type": "ephemeral"});
                 }
                 v
             }).collect();
-            let resp: Value = client
-                .post(&url)
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01")
-                .header("content-type", "application/json")
-                .json(&json!({
-                    "model": model,
-                    "max_tokens": 1024,
-                    "system": system_json,
-                    "messages": [{"role": "user", "content": user}]
-                }))
-                .send()
-                .await
-                .context("Anthropic request failed")?
-                .error_for_status()
-                .context("Anthropic API error")?
-                .json()
-                .await
-                .context("Anthropic response parse failed")?;
-
-            anthropic_text(&resp)
+            let request = client.post(url).header("x-api-key", api_key);
+            messages(request, provider, Value::Array(blocks), user).await
         }
-
         Provider::OpenAICompat { base_url, api_key, model } => {
             let url = format!(
                 "{}/v1/chat/completions",
                 base_url.trim_end_matches('/')
             );
-            let system_text = system.iter()
-                .map(|b| b.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
             let resp: Value = client
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", api_key))
@@ -106,7 +95,7 @@ pub async fn chat(client: &Client, provider: &Provider, system: &[SystemBlock], 
                 .json(&json!({
                     "model": model,
                     "messages": [
-                        {"role": "system", "content": system_text},
+                        {"role": "system", "content": system_text(system)},
                         {"role": "user",   "content": user}
                     ]
                 }))
@@ -127,8 +116,36 @@ pub async fn chat(client: &Client, provider: &Provider, system: &[SystemBlock], 
     }
 }
 
+async fn messages(
+    request: reqwest::RequestBuilder,
+    provider: &Provider,
+    system_json: Value,
+    user: &str,
+) -> Result<String> {
+    let resp: Value = request
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .json(&json!({
+            "model": model_name(provider),
+            "max_tokens": 1024,
+            "system": system_json,
+            "messages": [{"role": "user", "content": user}]
+        }))
+        .send()
+        .await
+        .with_context(|| format!("{} request failed", provider_name(provider)))?
+        .error_for_status()
+        .with_context(|| format!("{} API error", provider_name(provider)))?
+        .json()
+        .await
+        .with_context(|| format!("{} response parse failed", provider_name(provider)))?;
+
+    anthropic_text(&resp)
+}
+
 pub fn provider_name(p: &Provider) -> &'static str {
     match p {
+        Provider::Rhumbline { .. }    => "rhumbline",
         Provider::Anthropic { .. }    => "anthropic",
         Provider::OpenAICompat { .. } => "openai-compat",
     }
@@ -136,7 +153,7 @@ pub fn provider_name(p: &Provider) -> &'static str {
 
 pub fn model_name(p: &Provider) -> &str {
     match p {
-        Provider::Anthropic { model, .. }    => model,
+        Provider::Rhumbline { model, .. } | Provider::Anthropic { model, .. } => model,
         Provider::OpenAICompat { model, .. } => model,
     }
 }
@@ -144,6 +161,55 @@ pub fn model_name(p: &Provider) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rhumbline_sends_messages_over_socket_without_credentials() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let socket = std::env::temp_dir().join(format!("{}.sock", uuid::Uuid::new_v4()));
+        let listener = UnixListener::bind(&socket)?;
+        let provider = Provider::Rhumbline { model: "sonnet".into(), socket: socket.clone() };
+        assert_eq!(provider_name(&provider), "rhumbline");
+        let serve = async {
+            let (stream, _) = listener.accept().await?;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            assert_eq!(line, "POST /v1/messages HTTP/1.1\r\n");
+            let mut length = None;
+            loop {
+                line.clear();
+                anyhow::ensure!(reader.read_line(&mut line).await? > 0, "incomplete headers");
+                if line == "\r\n" {
+                    break;
+                }
+                let header = line.to_ascii_lowercase();
+                assert!(!header.starts_with("x-api-key:") && !header.starts_with("authorization:"));
+                if let Some(n) = header.strip_prefix("content-length:") {
+                    length = Some(n.trim().parse::<usize>()?);
+                }
+            }
+            let mut body = vec![0; length.context("missing length")?];
+            reader.read_exact(&mut body).await?;
+            let request: Value = serde_json::from_slice(&body)?;
+            assert_eq!(request["system"], "Guide\n\nDetails");
+            assert_eq!(request["messages"], json!([{"role":"user", "content":"Question"}]));
+            assert_eq!(request["model"], "sonnet");
+            let reply = r#"{"content":[{"type":"text","text":"answer"}]}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+            reader.get_mut().write_all(response.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let blocks = [SystemBlock::cached("Guide"), SystemBlock::plain("Details")];
+        let client = Client::new();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(serve, chat(&client, &provider, &blocks, "Question"))
+        }).await;
+        std::fs::remove_file(socket)?;
+        assert_eq!(result??.1, "answer");
+        Ok(())
+    }
 
     #[test]
     fn provider_names_are_stable() {

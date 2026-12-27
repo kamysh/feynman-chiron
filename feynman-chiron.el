@@ -60,24 +60,25 @@ inside a function body called later (e.g. from `M-x').")
 
 
 (defcustom feynman-chiron-default-provider 'anthropic
-  "Default API provider: openai or anthropic.
+  "Default API provider: rhumbline, openai or anthropic.
 `openai' speaks the OpenAI chat-completions wire format, so it also
 covers any OpenAI-compatible endpoint (DeepSeek, Together, OpenRouter,
 Groq, Mistral, Ollama, ...) when paired with `feynman-chiron-endpoint-url'.
 Can be overridden per-buffer with feynman-chiron-provider."
-  :type '(choice (const :tag "OpenAI-compatible (OpenAI, DeepSeek, Together, OpenRouter, Groq, ...)" openai)
+  :type '(choice (const :tag "Rhumbline (local socket)" rhumbline)
+                 (const :tag "OpenAI-compatible (OpenAI, DeepSeek, Together, OpenRouter, Groq, ...)" openai)
                  (const :tag "Anthropic" anthropic))
   :group 'feynman-chiron)
 
 (defvar-local feynman-chiron-provider nil
-  "API provider for this buffer: openai or anthropic.
+  "API provider for this buffer: rhumbline, openai or anthropic.
 If nil, uses feynman-chiron-default-provider.
 Set via file-local variables:
   # Local Variables:
   # feynman-chiron-provider: openai
   # End:")
 (put 'feynman-chiron-provider 'safe-local-variable
-     (lambda (v) (memq v '(nil openai anthropic))))
+     (lambda (v) (memq v '(nil rhumbline openai anthropic))))
 
 (defcustom feynman-chiron-openai-model "gpt-4"
   "Default OpenAI model."
@@ -178,7 +179,8 @@ other OpenAI-compatible endpoint. Examples:
   Ollama: http://localhost:11434/v1
 For provider \\='anthropic\\=', overrides the default
 https://api.anthropic.com — use for a local Anthropic-API-compatible
-proxy such as Meridian, e.g. http://localhost:3456.
+proxy.  Rhumbline ignores this option and uses RHUMBLINE_SOCKET
+or ~/.local/run/rhumbline/agent.sock without an API key.
 If nil, each provider uses its own real API endpoint."
   :type '(choice (const :tag "Default" nil)
                  (string :tag "Endpoint URL"))
@@ -582,9 +584,10 @@ or {\"name\": {\"schema\": \"name\"}} for simple format."
            ;; Resolve only the active provider's key: resolving the other
            ;; one too (via auth-source) can trigger an unwanted/unrelated
            ;; secret lookup (e.g. a GPG prompt) even when it's unused.
-           (chiron-api-key (if (eq provider 'anthropic)
-                                (feynman-chiron--anthropic-key)
-                              (feynman-chiron--openai-key)))
+           (chiron-api-key (pcase provider
+                             ('rhumbline nil)
+                             ('anthropic (feynman-chiron--anthropic-key))
+                             (_ (feynman-chiron--openai-key))))
            (process-environment
             (append
              (list
@@ -596,9 +599,14 @@ or {\"name\": {\"schema\": \"name\"}} for simple format."
                       (json-encode normalized-sources)))
              (when chiron-api-key
                (list (format "CHIRON_API_KEY=%s" chiron-api-key)))
-             (when feynman-chiron-endpoint-url
+             (when (and (not (eq provider 'rhumbline)) feynman-chiron-endpoint-url)
                (list (format "CHIRON_ENDPOINT_URL=%s" feynman-chiron-endpoint-url)))
-             process-environment)))
+             (copy-sequence process-environment))))
+
+      (when (eq provider 'rhumbline)
+        (dolist (name '("CHIRON_API_KEY" "ANTHROPIC_API_KEY" "OPENAI_API_KEY"
+                        "CHIRON_ENDPOINT_URL"))
+          (setenv name nil)))
 
       (setq feynman-chiron-backend-process
             (make-process
@@ -645,12 +653,7 @@ or {\"name\": {\"schema\": \"name\"}} for simple format."
 
 (defcustom feynman-chiron-response-timeout 60
   "Seconds to wait for a `process' response from the chiron-rs agent.
-A real LLM call (especially through a CLI-proxying endpoint like
-Meridian, which spawns a fresh `claude' subprocess per request, or a
-cold embedding-model load on the first retrieval) can legitimately
-take well over 10 seconds — measured ~20s through Meridian during
-testing. Too short a timeout here surfaces as a misleading
-\"JSON parse error: (json-end-of-file)\", not a timeout message."
+Allow time for model startup and multiple requests per turn."
   :type 'integer
   :group 'feynman-chiron)
 

@@ -152,6 +152,14 @@ fn build_provider() -> Result<Provider> {
     let provider_str = env::var("CHIRON_PROVIDER").unwrap_or_else(|_| "anthropic".into());
     let model        = env::var("CHIRON_MODEL")
         .context("CHIRON_MODEL is required")?;
+    if provider_str == "rhumbline" {
+        let socket = match env::var_os("RHUMBLINE_SOCKET") {
+            Some(path) => path.into(),
+            None => std::path::PathBuf::from(env::var_os("HOME").context("HOME is unset")?)
+                .join(".local/run/rhumbline/agent.sock"),
+        };
+        return Ok(Provider::Rhumbline { model, socket });
+    }
     let api_key      = env::var("CHIRON_API_KEY")
         .or_else(|_| env::var("ANTHROPIC_API_KEY"))
         .or_else(|_| env::var("OPENAI_API_KEY"))
